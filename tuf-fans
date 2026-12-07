@@ -1,0 +1,305 @@
+#!/usr/bin/python3
+"""TUF Fans: control de los ventiladores del ASUS TUF F15 FX506HC desde la bandeja.
+
+Este proceso es el que se queda abierto, así que no carga GTK: solo el icono, su menú y la conexión
+con el servicio tuf-fansd. La ventana es otro programa (tuf-fans-ventana) que se abre y se cierra aparte.
+"""
+import os
+import sys
+
+from gi.repository import Gio, GLib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LIB = HERE if os.path.exists(os.path.join(HERE, "tuf_fans_comun.py")) else "/usr/local/lib/tuf-fans"
+sys.path.insert(0, LIB)
+from tuf_fans_comun import (APP_ID, FANS, PERCENT, CurveProfiles, Service, Settings, find_hwmon,  # noqa: E402
+                            interpolate, read)
+
+WINDOW = os.path.join(LIB, "tuf-fans-ventana")
+
+
+class Tray:
+    """Icono de bandeja (StatusNotifierItem) con su menú (dbusmenu), hablando D-Bus directamente:
+    GTK 4 no trae bandeja propia. `menu()` devuelve la lista de entradas, cada una
+    (texto, marcada o None, activa, función), o None para un separador."""
+    WATCHER, WATCHER_PATH = "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
+    ITEM_PATH, MENU_PATH = "/StatusNotifierItem", "/MenuBar"
+    XML = """<node>
+    <interface name="org.kde.StatusNotifierItem">
+      <property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+      <property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+      <property name="WindowId" type="i" access="read"/><property name="IconThemePath" type="s" access="read"/>
+      <property name="IconName" type="s" access="read"/><property name="IconPixmap" type="a(iiay)" access="read"/>
+      <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+      <property name="ItemIsMenu" type="b" access="read"/><property name="Menu" type="o" access="read"/>
+      <method name="ProvideXdgActivationToken"><arg type="s" direction="in"/></method>
+      <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+      <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+      <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+      <method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method>
+      <signal name="NewToolTip"/>
+    </interface>
+    <interface name="com.canonical.dbusmenu">
+      <property name="Version" type="u" access="read"/><property name="TextDirection" type="s" access="read"/>
+      <property name="Status" type="s" access="read"/><property name="IconThemePath" type="as" access="read"/>
+      <method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+        <arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+      <method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/>
+        <arg type="a(ia{sv})" direction="out"/></method>
+      <method name="GetProperty"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+      <method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/>
+        <arg type="u" direction="in"/></method>
+      <method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
+      <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+      <method name="AboutToShowGroup"><arg type="ai" direction="in"/><arg type="ai" direction="out"/><arg type="ai" direction="out"/></method>
+      <signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal>
+    </interface></node>"""
+
+    def __init__(self, menu, on_activate):
+        self.menu, self.on_activate = menu, on_activate
+        self.available, self.tooltip, self.token, self.revision = False, "", None, 1
+        self.shown = []
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        for path, interface in zip((self.ITEM_PATH, self.MENU_PATH), Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces):
+            self.bus.register_object(path, interface, self.on_call, self.on_get, None)
+        # La bandeja puede aparecer más tarde (al iniciar sesión) o reiniciarse.
+        Gio.bus_watch_name_on_connection(self.bus, self.WATCHER, Gio.BusNameWatcherFlags.NONE,
+                                         self.on_watcher, self.on_no_watcher)
+
+    def on_watcher(self, *_args):
+        def done(bus, result):
+            try:
+                bus.call_finish(result)
+                self.available = True
+            except GLib.Error:
+                self.available = False
+        self.bus.call(self.WATCHER, self.WATCHER_PATH, self.WATCHER, "RegisterStatusNotifierItem",
+                      GLib.Variant("(s)", (self.ITEM_PATH,)), None, Gio.DBusCallFlags.NONE, 5000, None, done)
+
+    def on_no_watcher(self, *_args):
+        self.available = False
+
+    def update(self, tooltip):
+        """Avisa a la bandeja si han cambiado el texto o el menú."""
+        signature = [entry and entry[:3] for entry in self.menu()]
+        if tooltip != self.tooltip:
+            self.tooltip = tooltip
+            self.bus.emit_signal(None, self.ITEM_PATH, "org.kde.StatusNotifierItem", "NewToolTip", None)
+        if signature != self.shown:
+            self.shown = signature
+            self.revision += 1
+            self.bus.emit_signal(None, self.MENU_PATH, "com.canonical.dbusmenu", "LayoutUpdated",
+                                 GLib.Variant("(ui)", (self.revision, 0)))
+
+    def on_get(self, _bus, _sender, _path, interface, name):
+        if interface == "com.canonical.dbusmenu":
+            return {"Version": GLib.Variant("u", 3), "TextDirection": GLib.Variant("s", "ltr"),
+                    "Status": GLib.Variant("s", "normal"), "IconThemePath": GLib.Variant("as", [])}[name]
+        return {"Category": GLib.Variant("s", "Hardware"), "Id": GLib.Variant("s", "tuf-fans"),
+                "Title": GLib.Variant("s", "TUF Fans"), "Status": GLib.Variant("s", "Active"),
+                "WindowId": GLib.Variant("i", 0), "IconThemePath": GLib.Variant("s", "/usr/local/share/icons"),
+                "IconName": GLib.Variant("s", APP_ID + "-tray"), "IconPixmap": GLib.Variant("a(iiay)", []),
+                "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], "TUF Fans", GLib.markup_escape_text(self.tooltip))),
+                "ItemIsMenu": GLib.Variant("b", False), "Menu": GLib.Variant("o", self.MENU_PATH)}[name]
+
+    def properties(self, item):
+        entries = self.menu()
+        if item == 0:
+            return {"children-display": GLib.Variant("s", "submenu")}
+        if not 0 < item <= len(entries):
+            return None
+        if entries[item - 1] is None:
+            return {"type": GLib.Variant("s", "separator")}
+        label, checked, enabled, _callback = entries[item - 1]
+        props = {"label": GLib.Variant("s", label.replace("_", "__")), "enabled": GLib.Variant("b", enabled)}
+        if checked is not None:
+            props.update({"toggle-type": GLib.Variant("s", "radio"), "toggle-state": GLib.Variant("i", int(checked))})
+        return props
+
+    def event(self, item, kind):
+        entries = self.menu()
+        if kind == "clicked" and 0 < item <= len(entries) and entries[item - 1] and entries[item - 1][2]:
+            GLib.idle_add(lambda: entries[item - 1][3]() and False)
+
+    def on_call(self, _bus, _sender, _path, _interface, method, params, invocation):
+        args, reply = params.unpack(), None
+        if method == "ProvideXdgActivationToken":
+            self.token = args[0]
+        elif method in ("Activate", "SecondaryActivate"):
+            token, self.token = self.token, None
+            GLib.idle_add(lambda: self.on_activate(token) and False)
+        elif method == "GetLayout":
+            count = len(self.menu()) if args[0] == 0 and args[1] != 0 else 0
+            children = [GLib.Variant("(ia{sv}av)", (i, self.properties(i), [])) for i in range(1, count + 1)]
+            reply = GLib.Variant("(u(ia{sv}av))", (self.revision, (args[0], self.properties(args[0]) or {}, children)))
+        elif method == "GetGroupProperties":
+            ids = args[0] or range(len(self.menu()) + 1)
+            found = [(i, self.properties(i)) for i in ids]
+            reply = GLib.Variant("(a(ia{sv}))", ([(i, p) for i, p in found if p is not None],))
+        elif method == "GetProperty":
+            value = (self.properties(args[0]) or {}).get(args[1])
+            if value is None:
+                invocation.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "no existe")
+                return
+            reply = GLib.Variant("(v)", (value,))
+        elif method == "Event":
+            self.event(args[0], args[1])
+        elif method == "EventGroup":
+            for item, kind, _data, _time in args[0]:
+                self.event(item, kind)
+            reply = GLib.Variant("(ai)", ([],))
+        elif method == "AboutToShow":
+            reply = GLib.Variant("(b)", (False,))
+        elif method == "AboutToShowGroup":
+            reply = GLib.Variant("(aiai)", ([], []))
+        invocation.return_value(reply)
+
+
+class App(Gio.Application):
+    def __init__(self, in_tray):
+        super().__init__(application_id=APP_ID + ".Bandeja")
+        self.in_tray, self.tray, self.window_open, self.stamps = in_tray, None, False, None
+
+    def do_activate(self):
+        if self.tray is None:
+            self.hold()
+            self.reload()
+            self.apply_at_login = self.in_tray and self.settings["aplicar_curva"]
+            self.service = Service(self.on_service)
+            self.tray = Tray(self.menu, self.open_window)
+            Gio.bus_watch_name(Gio.BusType.SESSION, APP_ID, Gio.BusNameWatcherFlags.NONE,
+                               self.on_window_open, self.on_window_closed)
+            self.reconnect()
+            GLib.timeout_add_seconds(2, self.reconnect)
+            if not self.in_tray:
+                self.open_window(os.environ.get("XDG_ACTIVATION_TOKEN"))
+
+    # --- perfiles y ajustes: la ventana puede cambiarlos ---
+    def reload(self):
+        def stamp(path):
+            try:
+                return os.stat(path).st_mtime_ns
+            except OSError:
+                return None
+        if self.stamps is None:
+            self.store, self.settings = CurveProfiles(), Settings()
+        stamps = stamp(self.store.path), stamp(self.settings.path)
+        if self.stamps is not None and stamps != self.stamps:
+            self.store, self.settings = CurveProfiles(), Settings()
+        self.stamps = stamps
+
+    # --- servicio ---
+    def reconnect(self):
+        if not self.service.sock:
+            self.service.connect()
+            self.on_service(False)
+        return True
+
+    def on_service(self, first):
+        st = self.service.status
+        self.reload()
+        if st:
+            if st["mode"] == "curve":
+                self.store.select_matching(st["curves"])
+            if first and self.apply_at_login and st["mode"] == "auto":
+                self.use_curve(self.store.active)
+            elif st["mode"] != "auto" and st["keep"] != self.settings["mantener"]:
+                # La bandeja es la dueña del control: si muere sin «Mantener», el servicio vuelve a la BIOS.
+                self.service.send(cmd="claim", keep=self.settings["mantener"])
+            if first:
+                self.apply_at_login = False
+        self.tray.update(self.summary())
+
+    def use_curve(self, index):
+        self.store.active = index
+        try:
+            self.store.save()
+        except OSError:
+            pass                        # se aplica igual; solo no se recordará cuál era
+        self.service.send(cmd="curve", cpu=self.store.current["cpu"], gpu=self.store.current["gpu"],
+                          keep=self.settings["mantener"])
+
+    def use_fixed(self):
+        """Fija los ventiladores a la velocidad que llevan ahora."""
+        hwmon, values = find_hwmon("asus"), {}
+        for key, index, _label, rpms in FANS:
+            rpm = read(f"{hwmon}/fan{index}_input") or ""
+            values[key] = round(interpolate(int(rpm), rpms, PERCENT)) if rpm.isdigit() and rpm != "0" else 50
+        self.service.send(cmd="manual", keep=self.settings["mantener"], **values)
+
+    # --- bandeja ---
+    def summary(self):
+        st = self.service.status
+        if st is None:
+            return self.service.error or "Conectando…"
+        text = {"auto": "BIOS", "manual": "Velocidad fija"}.get(st["mode"], f"Curva: {self.store.current['nombre']}")
+        return text + (" (al máximo por temperatura)" if st["boost"] else "")
+
+    def menu(self):
+        st = self.service.status
+        ready, mode = st is not None, st["mode"] if st else None
+        entries = [("Abrir TUF Fans", None, True, self.open_window), None,
+                   ("BIOS", mode == "auto", ready, lambda: self.service.send(cmd="auto")),
+                   ("Velocidad fija", mode == "manual", ready, self.use_fixed)]
+        for i, p in enumerate(self.store.items):
+            entries.append((f"Curva: {p['nombre']}", mode == "curve" and i == self.store.active, ready,
+                            lambda i=i: self.use_curve(i)))
+        return entries + [None, ("Salir", None, True, self.leave)]
+
+    # --- ventana ---
+    def open_window(self, token=None):
+        """Si ya está abierta, el segundo proceso solo la trae al frente y termina."""
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+        if token:
+            launcher.setenv("XDG_ACTIVATION_TOKEN", token, True)    # permite a Wayland darle el foco
+        else:
+            launcher.unsetenv("XDG_ACTIVATION_TOKEN")
+        launcher.spawnv([WINDOW])
+
+    def on_window_open(self, *_args):
+        self.window_open = True
+
+    def on_window_closed(self, *_args):
+        if self.window_open and not self.tray.available:
+            GLib.idle_add(self.finish)      # sin bandeja no habría forma de volver a abrirla ni de salir
+        self.window_open = False
+
+    def leave(self):
+        if not self.window_open:
+            self.finish()
+            return
+        self.get_dbus_connection().call(APP_ID, "/" + APP_ID.replace(".", "/"), "org.gtk.Actions", "Activate",
+                                        GLib.Variant("(sava{sv})", ("salir", [], {})), None,
+                                        Gio.DBusCallFlags.NO_AUTO_START, 2000, None, None)
+        deadline = GLib.get_monotonic_time() + 2_000_000
+
+        def wait():
+            if self.window_open and GLib.get_monotonic_time() < deadline:
+                return True
+            self.finish()
+            return False
+        GLib.timeout_add(50, wait)
+
+    def finish(self):
+        self.reload()
+        if self.service.status and not self.settings["mantener"]:
+            self.service.send(cmd="auto")
+        self.service.close()
+        self.quit()
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Ejecuta la app con tu usuario normal, sin sudo.")
+    in_tray = "--bandeja" in sys.argv
+    app = App(in_tray)
+    app.register(None)
+    if app.get_is_remote():                 # la bandeja ya está en marcha
+        if not in_tray:
+            os.execv(WINDOW, [WINDOW])
+        return 0
+    return app.run(sys.argv[:1])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,574 @@
+#!/usr/bin/python3
+"""Ventana de TUF Fans. La abre la bandeja (tuf-fans) y solo existe mientras está a la vista."""
+import os
+import shutil
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from tuf_fans_comun import (APP_ID, CURVE_TEMPS, DEFAULT_CURVE, FANS, HOT, PERCENT, PROFILE_FILE, PROFILES,  # noqa: E402
+                            CurveProfiles, Service, Settings, find_hwmon, interpolate, read, round_rpm, thousands)
+
+CSS = """
+.fan-card { padding: 14px 18px; }
+.rpm { font-size: 20pt; font-weight: 700; font-feature-settings: "tnum"; }
+"""
+
+
+class CurveEditor(Gtk.DrawingArea):
+    """Gráfica con un punto por temperatura. Se arrastran con el ratón o con las flechas del teclado."""
+    LEFT, RIGHT, TOP, BOTTOM = 44, 12, 10, 24
+    T_MIN, T_MAX = 35, 90
+    RPM_MIN, RPM_MAX = 1000, 6000
+
+    def __init__(self, label, rpms, hot, on_change):
+        super().__init__(content_height=160, hexpand=True, focusable=True)
+        self.curve, self.temp, self.applied = list(DEFAULT_CURVE), None, None
+        self.rpms = rpms
+        self.hot, self.selected, self.dragging, self.on_change = hot, 0, False, on_change
+        self.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+                             [f"Curva del ventilador {label}",
+                              "Izquierda y derecha eligen un punto; arriba y abajo lo mueven"])
+        self.set_draw_func(self.draw)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.on_begin)
+        drag.connect("drag-update", self.on_update)
+        drag.connect("drag-end", self.on_end)
+        self.add_controller(drag)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.connect("notify::has-focus", lambda *_: self.queue_draw())
+
+    def x(self, temp):
+        return self.LEFT + (temp - self.T_MIN) / (self.T_MAX - self.T_MIN) * (self.get_width() - self.LEFT - self.RIGHT)
+
+    def y_rpm(self, rpm):
+        share = (self.RPM_MAX - rpm) / (self.RPM_MAX - self.RPM_MIN)
+        return self.TOP + share * (self.get_height() - self.TOP - self.BOTTOM)
+
+    def y(self, pct):
+        return self.y_rpm(interpolate(pct, PERCENT, self.rpms))
+
+    def move(self, pct):
+        """Mueve el punto elegido y empuja a sus vecinos: la curva nunca baja al subir la temperatura."""
+        pct = min(max(int(round(pct)), 20), 100)
+        new = [min(p, pct) if i < self.selected else max(p, pct) if i > self.selected else pct
+               for i, p in enumerate(self.curve)]
+        if new != self.curve:
+            self.curve = new
+            self.on_change()
+        self.queue_draw()
+
+    def pointer_pct(self, y):
+        share = (y - self.TOP) / (self.get_height() - self.TOP - self.BOTTOM)
+        return interpolate(self.RPM_MAX - share * (self.RPM_MAX - self.RPM_MIN), self.rpms, PERCENT)
+
+    def on_begin(self, gesture, x, y):
+        self.grab_focus()
+        self.selected = min(range(len(CURVE_TEMPS)), key=lambda i: abs(self.x(CURVE_TEMPS[i]) - x))
+        self.dragging, self.start_y = True, y
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.move(self.pointer_pct(y))
+
+    def on_update(self, _gesture, _dx, dy):
+        self.move(self.pointer_pct(self.start_y + dy))
+
+    def on_end(self, *_args):
+        self.dragging = False
+        self.queue_draw()
+
+    def on_key(self, _controller, key, *_args):
+        if key in (Gdk.KEY_Left, Gdk.KEY_Right):
+            step = 1 if key == Gdk.KEY_Right else -1
+            self.selected = min(max(self.selected + step, 0), len(CURVE_TEMPS) - 1)
+            self.queue_draw()
+        elif key in (Gdk.KEY_Up, Gdk.KEY_Down):
+            self.move(self.curve[self.selected] + (1 if key == Gdk.KEY_Up else -1))
+        else:
+            return False
+        return True
+
+    def draw(self, _area, cr, width, height):
+        fg = self.get_color()
+        accent = Adw.StyleManager.get_default().get_accent_color_rgba()
+
+        def color(c, alpha):
+            cr.set_source_rgba(c.red, c.green, c.blue, alpha)
+
+        def text(string, x, y, align):
+            extents = cr.text_extents(string)
+            cr.move_to(x - extents.width * align, y)
+            cr.show_text(string)
+
+        right, bottom = width - self.RIGHT, self.y_rpm(self.RPM_MIN)
+        cr.set_font_size(11)
+        cr.set_line_width(1)
+        color(fg, 0.07)                                     # zona de la protección por calor
+        cr.rectangle(self.x(self.hot), self.TOP, right - self.x(self.hot), bottom - self.TOP)
+        cr.fill()
+        for rpm in range(self.RPM_MIN, self.RPM_MAX + 1, 1000):
+            color(fg, 0.12)
+            cr.move_to(self.LEFT, self.y_rpm(rpm))
+            cr.line_to(right, self.y_rpm(rpm))
+            cr.stroke()
+            color(fg, 0.6)
+            text(thousands(rpm), self.LEFT - 8, self.y_rpm(rpm) + 4, 1)
+        color(fg, 0.6)
+        for temp in CURVE_TEMPS:
+            text(f"{temp} °C", self.x(temp), height - 7, 0.5)
+
+        points = list(zip(map(self.x, CURVE_TEMPS), map(self.y, self.curve)))
+        # El servicio interpola en porcentaje, y en RPM eso es una línea algo curva: se dibuja grado a grado.
+        line = [(self.x(temp), self.y(interpolate(temp, CURVE_TEMPS, self.curve)))
+                for temp in range(self.T_MIN, self.hot + 1)]
+        cr.move_to(line[0][0], bottom)
+        for point in line:
+            cr.line_to(*point)
+        cr.line_to(line[-1][0], bottom)
+        color(accent, 0.18)
+        cr.fill()
+        cr.move_to(*line[0])
+        for point in line[1:]:
+            cr.line_to(*point)
+        cr.line_to(self.x(self.hot), self.y(100))
+        cr.line_to(right, self.y(100))
+        color(accent, 1)
+        cr.set_line_width(2.5)
+        cr.stroke()
+        for i, point in enumerate(points):
+            active = i == self.selected and (self.dragging or self.has_focus())
+            cr.arc(*point, 7 if active else 5, 0, 6.2832)
+            color(accent, 1)
+            cr.fill()
+            if active:
+                color(fg, 1)
+                label_y = point[1] - 12 if point[1] > self.TOP + 24 else point[1] + 22
+                text(f"{thousands(round_rpm(self.curve[i], self.rpms))} RPM", point[0], label_y, 0.5)
+
+        if self.temp is not None and self.applied is not None:     # dónde está ahora mismo
+            x = self.x(min(max(self.temp, self.T_MIN), self.T_MAX))
+            color(fg, 0.5)
+            cr.set_line_width(1)
+            cr.set_dash([3, 3])
+            cr.move_to(x, self.TOP)
+            cr.line_to(x, bottom)
+            cr.stroke()
+            cr.set_dash([])
+            color(fg, 1)
+            cr.arc(x, self.y(self.applied), 4, 0, 6.2832)
+            cr.fill()
+
+
+class FanCard(Gtk.Box):
+    def __init__(self, index, label, rpms, hot, on_change):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.add_css_class("card")
+        self.add_css_class("fan-card")
+        self.index, self.rpms, self.rpm = index, rpms, None
+
+        top = Gtk.Box()
+        title = Gtk.Label(label=f"Ventilador {label}", xalign=0, hexpand=True)
+        title.add_css_class("heading")
+        self.rpm_label = Gtk.Label(label="— RPM")
+        self.rpm_label.add_css_class("rpm")
+        top.append(title)
+        top.append(self.rpm_label)
+
+        self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 20, 100, 1)
+        self.scale.set_draw_value(False)
+        self.scale.set_round_digits(0)
+        self.scale.set_value(50)
+        self.scale.update_property([Gtk.AccessibleProperty.LABEL], [f"Velocidad del ventilador {label}"])
+        for rpm in (2000, 3000, 4000, 5000):
+            self.scale.add_mark(interpolate(rpm, rpms, PERCENT), Gtk.PositionType.BOTTOM, thousands(rpm))
+        self.scale.connect("value-changed", on_change)
+
+        self.info = Gtk.Label(xalign=0)
+        self.info.add_css_class("dim-label")
+        self.editor = CurveEditor(label, rpms, hot, on_change)
+        for widget in (top, self.scale, self.editor, self.info):
+            self.append(widget)
+
+    @property
+    def percent(self):
+        return int(round(self.scale.get_value()))
+
+    def refresh_rpm(self, hwmon):
+        value = read(f"{hwmon}/fan{self.index}_input") or ""
+        self.rpm = int(value) if value.isdigit() else None
+        self.rpm_label.set_label(f"{thousands(self.rpm)} RPM" if self.rpm is not None else "— RPM")
+
+    def match_current(self):
+        """Coloca la barra donde ya gira el ventilador, para que no dé un salto."""
+        if self.rpm:
+            self.scale.set_value(round(interpolate(self.rpm, self.rpms, PERCENT)))
+
+    def show(self, mode, boost=False, applied=None, temp=None, own_temp=True):
+        self.scale.set_visible(mode != "curve")
+        self.editor.set_visible(mode == "curve")
+        self.scale.set_sensitive(mode == "manual")
+        self.editor.temp, self.editor.applied = temp, applied
+        self.editor.queue_draw()
+        if boost:
+            text = "Al máximo por temperatura"
+        elif mode == "manual":
+            text = f"Objetivo: unas {thousands(round_rpm(self.percent, self.rpms))} RPM"
+        elif mode == "curve" and applied is not None and temp is not None:
+            text = f"Objetivo: unas {thousands(round_rpm(applied, self.rpms))} RPM a {round(temp)} °C"
+            if not own_temp:
+                text += " (GPU en reposo: sigue a la CPU)"
+        elif mode == "curve":
+            text = "Aplicando la curva…"
+        else:
+            text = "Lo controla la BIOS"
+        self.info.set_label(text)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="TUF Fans", default_width=480, default_height=770,
+                         icon_name=APP_ID)
+        self.settings, self.service, self.updating = Settings(), Service(self.render), False
+        self.send_id, self.sent_at = 0, 0
+        self.profile_busy, self.last_message = False, ""
+        self.asus, self.cpu = find_hwmon("asus"), find_hwmon("coretemp")
+        self.asusctl = shutil.which("asusctl")
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(self.get_display(), provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.title = Adw.WindowTitle(title="TUF Fans")
+        header = Adw.HeaderBar(title_widget=self.title)
+        preferences = Gtk.Button(icon_name="emblem-system-symbolic", tooltip_text="Ajustes")
+        preferences.connect("clicked", self.on_preferences)
+        header.pack_start(preferences)
+        self.banner = Adw.Banner()
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.add_top_bar(self.banner)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                      margin_top=12, margin_bottom=18, margin_start=16, margin_end=16)
+        self.modes = Adw.ToggleGroup(homogeneous=True)
+        for name, label in (("auto", "BIOS"), ("manual", "Fijo"), ("curve", "Curva")):
+            self.modes.add(Adw.Toggle(name=name, label=label))
+        self.modes.connect("notify::active-name", self.on_mode)
+        box.append(self.modes)
+        self.store = CurveProfiles()
+        self.curve_row = Adw.ComboRow(title="Perfil")
+        self.curve_row.connect("notify::selected", self.on_curve_profile)
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Nuevo perfil", valign=Gtk.Align.CENTER)
+        add.add_css_class("flat")
+        add.set_action_name("win.curve-new")
+        menu = Gio.Menu()
+        for label, action in (("Cambiar nombre…", "rename"), ("Restablecer curvas", "reset"), ("Borrar perfil…", "delete")):
+            menu.append(label, f"win.curve-{action}")
+        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="Opciones del perfil",
+                              valign=Gtk.Align.CENTER)
+        more.add_css_class("flat")
+        self.curve_row.add_suffix(add)
+        self.curve_row.add_suffix(more)
+        self.actions = {}
+        for name, callback in (("new", self.on_new), ("rename", self.on_rename), ("reset", self.on_reset),
+                               ("delete", self.on_delete)):
+            self.actions[name] = Gio.SimpleAction.new(f"curve-{name}", None)
+            self.actions[name].connect("activate", callback)
+            self.add_action(self.actions[name])
+        self.curve_group = Adw.PreferencesGroup()
+        self.curve_group.add(self.curve_row)
+        box.append(self.curve_group)
+
+        self.cards = {}
+        for key, index, label, rpms in FANS:
+            self.cards[key] = FanCard(index, label, rpms, HOT[key], self.on_change)
+            box.append(self.cards[key])
+        self.show_profiles()
+
+        self.profile = Adw.ComboRow(title="Modo de rendimiento",
+                                    subtitle="También cambia la potencia de la CPU y la GPU",
+                                    model=Gtk.StringList.new([p[2] for p in PROFILES]))
+        self.profile.connect("notify::selected", self.on_profile)
+        self.profile.set_sensitive(bool(self.asusctl))
+        profile_group = Adw.PreferencesGroup()
+        profile_group.add(self.profile)
+        box.append(profile_group)
+
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=box)
+        view.set_content(scroller)
+        self.toasts = Adw.ToastOverlay(child=view)
+        self.set_content(self.toasts)
+
+        self.refresh()
+        self.timer = GLib.timeout_add_seconds(1, self.refresh)
+        self.connect("close-request", self.on_close)
+
+    @property
+    def mode(self):
+        return self.modes.get_active_name()
+
+    def set_curves(self, curves):
+        for key, card in self.cards.items():
+            card.editor.curve = list(curves[key])
+            card.editor.queue_draw()
+
+    def show_profiles(self):
+        """Pone en pantalla la lista de perfiles y las curvas del activo."""
+        was, self.updating = self.updating, True
+        self.curve_row.set_model(Gtk.StringList.new([p["nombre"] for p in self.store.items]))
+        self.curve_row.set_selected(self.store.active)
+        self.actions["delete"].set_enabled(len(self.store.items) > 1)
+        self.set_curves(self.store.current)
+        self.updating = was
+
+    def curves(self):
+        return {key: card.editor.curve for key, card in self.cards.items()}
+
+    # --- órdenes al servicio ---
+    def send_mode(self):
+        self.send_id, self.sent_at = 0, GLib.get_monotonic_time()
+        if self.mode == "manual":
+            values = {key: card.percent for key, card in self.cards.items()}
+        elif self.mode == "curve":
+            values = self.curves()
+            self.save_profiles()
+        else:
+            self.service.send(cmd="auto")
+            return False
+        # La bandeja se hace cargo enseguida; hasta entonces, cerrar esta ventana no debe soltar el control.
+        self.service.send(cmd=self.mode, keep=True, **values)
+        return False
+
+    def save_profiles(self):
+        try:
+            self.store.save()
+        except OSError as e:
+            self.toasts.add_toast(Adw.Toast(title=f"No se pudieron guardar los perfiles: {e.strerror}"))
+
+    # --- acciones del usuario ---
+    def on_mode(self, *_args):
+        if self.updating:
+            return
+        if self.send_id:
+            GLib.source_remove(self.send_id)
+        if self.mode == "manual":
+            self.updating = True
+            for card in self.cards.values():
+                card.refresh_rpm(self.asus)
+                card.match_current()
+            self.updating = False
+        self.send_mode()
+        self.render()
+
+    def on_change(self, *_args):
+        if self.updating or self.mode == "auto":
+            return
+        if self.mode == "manual":
+            for card in self.cards.values():
+                card.show("manual", bool(self.service.status and self.service.status["boost"]))
+        else:
+            self.store.set_curves(self.curves())
+        if not self.send_id:            # como mucho una orden cada 150 ms al arrastrar
+            self.send_id = GLib.timeout_add(150, self.send_mode)
+
+    def on_reset(self, *_args):
+        self.set_curves({"cpu": DEFAULT_CURVE, "gpu": DEFAULT_CURVE})
+        self.on_change()
+
+    def on_curve_profile(self, *_args):
+        if self.updating or self.curve_row.get_selected() >= len(self.store.items):
+            return
+        self.store.active = self.curve_row.get_selected()
+        self.set_curves(self.store.current)
+        self.on_change()
+
+    # --- ajustes ---
+    def on_preferences(self, *_args):
+        dialog = Adw.PreferencesDialog(title="Ajustes", content_width=440)
+        page = Adw.PreferencesPage()
+
+        def switch(group, title, subtitle, value, setter):
+            row = Adw.SwitchRow(title=title, subtitle=subtitle, active=value)
+
+            def changed(*_args):
+                try:
+                    setter(row.get_active())
+                except OSError as e:
+                    dialog.add_toast(Adw.Toast(title=f"No se pudo guardar: {e.strerror}"))
+            row.connect("notify::active", changed)
+            group.add(row)
+            return row
+
+        def set_autostart(on):
+            self.settings.autostart = on
+            apply_row.set_sensitive(on)
+
+        login = Adw.PreferencesGroup(title="Al iniciar el equipo")
+        switch(login, "Abrir TUF Fans al iniciar", "Al entrar en tu sesión, queda en la bandeja",
+               self.settings.autostart, set_autostart)
+        apply_row = switch(login, "Poner también la curva", "Apagado: arranca en BIOS y eliges tú",
+                           self.settings["aplicar_curva"], lambda on: self.settings.__setitem__("aplicar_curva", on))
+        apply_row.set_sensitive(self.settings.autostart)
+        leave = Adw.PreferencesGroup(title="Al salir")
+        switch(leave, "Mantener la velocidad al salir",
+               "Apagado: al elegir Salir, vuelve a la BIOS. Cerrar con la X no es salir: sigue en la bandeja",
+               self.settings["mantener"], lambda on: self.settings.__setitem__("mantener", on))
+        page.add(login)
+        page.add(leave)
+        dialog.add(page)
+        dialog.present(self)
+
+    def profiles_changed(self):
+        self.show_profiles()
+        self.save_profiles()
+        self.on_change()
+
+    def ask_name(self, heading, button, text, ignore, accept):
+        entry = Gtk.Entry(text=text, activates_default=True, max_length=CurveProfiles.MAX_NAME)
+        entry.update_property([Gtk.AccessibleProperty.LABEL], ["Nombre del perfil"])
+        problem = Gtk.Label(xalign=0)
+        problem.add_css_class("error")
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        content.append(entry)
+        content.append(problem)
+        dialog = Adw.AlertDialog(heading=heading, extra_child=content, default_response="ok", close_response="cancel")
+        dialog.add_response("cancel", "Cancelar")
+        dialog.add_response("ok", button)
+        dialog.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+
+        def check(*_args):
+            error = self.store.name_error(entry.get_text(), ignore)
+            dialog.set_response_enabled("ok", error is None)
+            problem.set_label(error if error and entry.get_text().strip() else "")
+
+        def respond(_dialog, response):
+            if response == "ok" and self.store.name_error(entry.get_text(), ignore) is None:
+                accept(entry.get_text())
+                self.profiles_changed()
+        entry.connect("changed", check)
+        dialog.connect("response", respond)
+        check()
+        dialog.set_focus(entry)
+        dialog.present(self)
+
+    def on_new(self, *_args):
+        self.ask_name("Nuevo perfil", "Crear", "", None, self.store.add)
+
+    def on_rename(self, *_args):
+        self.ask_name("Cambiar nombre", "Guardar", self.store.current["nombre"], self.store.current, self.store.rename)
+
+    def on_delete(self, *_args):
+        dialog = Adw.AlertDialog(heading=f"¿Borrar «{self.store.current['nombre']}»?",
+                                 body="Se borran sus dos curvas. No se puede deshacer.", close_response="cancel")
+        dialog.add_response("cancel", "Cancelar")
+        dialog.add_response("delete", "Borrar")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def respond(_dialog, response):
+            if response == "delete":
+                self.store.delete()
+                self.profiles_changed()
+        dialog.connect("response", respond)
+        dialog.present(self)
+
+    def on_profile(self, *_args):
+        if self.updating:
+            return
+        self.profile_busy = True
+        name = PROFILES[self.profile.get_selected()][1]
+
+        def done(process, result):
+            try:
+                process.wait_check_finish(result)
+            except GLib.Error:
+                self.toasts.add_toast(Adw.Toast(title="No se pudo cambiar el modo de rendimiento"))
+            self.profile_busy = False
+        Gio.Subprocess.new([self.asusctl, "profile", "set", name],
+                           Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE
+                           ).wait_check_async(None, done)
+
+    def on_close(self, *_args):
+        """Cerrar termina este proceso y libera su memoria; la bandeja sigue con el control."""
+        if self.send_id:
+            GLib.source_remove(self.send_id)
+            self.send_mode()
+        GLib.source_remove(self.timer)
+        self.service.close()
+        return False
+
+    # --- pantalla ---
+    def render(self, first=False):
+        st = self.service.status
+        # Justo tras una orden puede llegar un estado anterior a ella: no se le hace caso.
+        fresh = not self.send_id and GLib.get_monotonic_time() - self.sent_at > 500_000
+        self.updating = True
+        if st is None:
+            self.modes.set_active_name("auto")
+        elif first or fresh:                # también puede haber cambiado algo desde la bandeja
+            self.modes.set_active_name(st["mode"])
+            if st["mode"] == "manual":
+                for key, card in self.cards.items():
+                    card.scale.set_value(st[key])
+            elif st["mode"] == "curve" and (first or st["curves"] != self.curves()):
+                self.store = CurveProfiles()
+                unknown = not self.store.select_matching(st["curves"])
+                self.show_profiles()
+                if unknown:
+                    self.send_mode()        # una curva que no es de ningún perfil: se pone la del activo
+        self.updating = False
+
+        mode, boost = self.mode, bool(st and st["boost"])
+        self.modes.set_sensitive(st is not None)
+        self.curve_group.set_visible(mode == "curve")
+        applied = (st["applied"] if st and st["mode"] == mode else None) or (None, None)
+        temps = (st["cpu_temp"], st["gpu_temp"]) if st else (None, None)
+        self.cards["cpu"].show(mode, boost, applied[0], temps[0])
+        self.cards["gpu"].show(mode, boost, applied[1], temps[0] if temps[1] is None else temps[1],
+                               temps[1] is not None)
+        if st:
+            self.banner.set_title("Temperatura alta: ventiladores al máximo hasta que baje")
+            self.banner.set_revealed(boost)
+            if st["message"] and st["message"] != self.last_message:
+                self.toasts.add_toast(Adw.Toast(title=st["message"], timeout=8))
+            self.last_message = st["message"]
+        elif self.service.error:
+            self.banner.set_title(self.service.error)
+            self.banner.set_revealed(True)
+
+    def refresh(self):
+        if not self.service.sock:
+            self.service.connect()
+            self.render()
+        for card in self.cards.values():
+            card.refresh_rpm(self.asus)
+        temp = read(f"{self.cpu}/temp1_input")
+        self.title.set_subtitle(f"CPU a {int(temp) // 1000} °C" if temp else "")
+        current = read(PROFILE_FILE)
+        if not self.profile_busy:
+            self.updating = True
+            for i, (value, _, _) in enumerate(PROFILES):
+                if value == current:
+                    self.profile.set_selected(i)
+            self.updating = False
+        return True
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        leave = Gio.SimpleAction.new("salir", None)     # la usa la bandeja al elegir Salir
+        leave.connect("activate", lambda *_: [w.close() for w in self.get_windows()])
+        self.add_action(leave)
+
+    def do_activate(self):
+        (self.get_active_window() or Window(self)).present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv[:1]))

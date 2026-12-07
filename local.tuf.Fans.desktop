@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=TUF Fans
+Comment=Velocidad de los ventiladores de CPU y GPU
+Exec=/usr/local/bin/tuf-fans
+Icon=local.tuf.Fans
+Terminal=false
+Type=Application
+Categories=System;HardwareSettings;
+Keywords=fan;ventilador;asus;tuf;rpm;

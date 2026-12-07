@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style type="text/css" id="current-color-scheme">.ColorScheme-Text { color: #fcfcfc; }</style>
+  <g class="ColorScheme-Text" fill="currentColor">
+    <path d="M29.5 28 C24 20 27 10 40 7.5 C45 8.8 48 10.8 50 13 C42 12.5 36 18 35.5 28 Z" transform="rotate(0 32 32)"/>
+    <path d="M29.5 28 C24 20 27 10 40 7.5 C45 8.8 48 10.8 50 13 C42 12.5 36 18 35.5 28 Z" transform="rotate(72 32 32)"/>
+    <path d="M29.5 28 C24 20 27 10 40 7.5 C45 8.8 48 10.8 50 13 C42 12.5 36 18 35.5 28 Z" transform="rotate(144 32 32)"/>
+    <path d="M29.5 28 C24 20 27 10 40 7.5 C45 8.8 48 10.8 50 13 C42 12.5 36 18 35.5 28 Z" transform="rotate(216 32 32)"/>
+    <path d="M29.5 28 C24 20 27 10 40 7.5 C45 8.8 48 10.8 50 13 C42 12.5 36 18 35.5 28 Z" transform="rotate(288 32 32)"/>
+    <circle cx="32" cy="32" r="4.5"/>
+    <path fill-rule="evenodd" d="M32 2 a30 30 0 1 0 0.01 0 Z M32 6 a26 26 0 1 1 -0.01 0 Z"/>
+  </g>
+</svg>
