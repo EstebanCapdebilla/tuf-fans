@@ -98,6 +98,14 @@ class ProfilesTest(unittest.TestCase):
         self.write("ajustes.json", "[roto")
         self.assertFalse(app.Settings(self.dir, auto)["mantener"])
 
+    def test_locked_kernel(self):
+        path = os.path.join(self.dir, "lockdown")
+        self.assertFalse(app.locked_down(path))                     # kernel sin lockdown
+        for text, locked in (("[none] integrity confidentiality", False), ("none [integrity] confidentiality", True),
+                             ("none integrity [confidentiality]", True), ("", False)):
+            self.write("lockdown", text + "\n")
+            self.assertEqual(app.locked_down(path), locked, text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

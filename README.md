@@ -1,4 +1,10 @@
-# TUF Fans
+# TUF Fans (versión EAC)
+
+> [!NOTE]
+> **Esta es la versión EAC**, para quien alterna el kernel normal con `linux-cachyos-eac` (Fortnite). En el kernel normal
+> hace lo mismo que la [versión original](https://github.com/EstebanCapdebilla/tuf-fans/tree/main). En el kernel EAC
+> **no controla la velocidad de los ventiladores**: muestra las RPM y la temperatura y cambia el modo de rendimiento.
+> [Más detalles](#con-el-kernel-eac-fortnite).
 
 Control de los ventiladores del **ASUS TUF Gaming F15 FX506HC** en Linux: velocidad fija o curva por
 temperatura, por separado para la CPU y la GPU, desde un icono en la bandeja.
@@ -19,6 +25,17 @@ canal que [G-Helper experimental](https://github.com/seerge/g-helper-experimenta
 - **Inicio con el equipo**, opcional.
 - **Modo de rendimiento** (Silencioso, Equilibrado, Turbo) mediante `asusctl`.
 
+## Con el kernel EAC (Fortnite)
+
+El kernel `linux-cachyos-eac` arranca con `lockdown=integrity`, que exige Easy Anti-Cheat y prohíbe `/dev/port` incluso
+al administrador. Ahí no se puede elegir la velocidad de los ventiladores: los controla la BIOS y el servicio ni arranca.
+
+TUF Fans sigue mostrando las RPM y la temperatura, y permite cambiar el modo de rendimiento desde la ventana o la
+bandeja. Las curvas vuelven al arrancar el kernel normal, también con Secure Boot activado.
+
+El driver `asus-nb-wmi` ofrece `pwm1_enable` y `pwm2_enable`, pero en este modelo no sirven: acepta el valor 0 (máximo)
+y los ventiladores no cambian de velocidad. Comprobado con el kernel 7.3.7.
+
 ## Seguridad
 
 El EC no tiene mecanismo propio de protección: si nadie lo corrige, deja los ventiladores fijos. Por eso todo pasa por
@@ -37,6 +54,10 @@ La bandeja y la ventana corren con tu usuario, sin permisos de administrador.
 En Arch o CachyOS:
 
 ```bash
+git clone -b eac https://github.com/EstebanCapdebilla/tuf-fans.git tuf-fans-eac && cd tuf-fans-eac
+```
+
+```bash
 sudo pacman -S --needed python-gobject python-cairo gtk4 libadwaita
 ```
 
@@ -46,6 +67,8 @@ sudo ./install.sh
 
 Opcionales: `asusctl` (modo de rendimiento) y `nvidia-utils` (temperatura de la GPU). Tu usuario debe estar en el
 grupo `wheel`. Después, abre **TUF Fans** desde el menú de aplicaciones.
+
+Si ya tienes la versión original, esta la reemplaza y conserva tus perfiles.
 
 Tus perfiles y ajustes están en `~/.config/tuf-fans/`. Copia esa carpeta si quieres conservarlos.
 

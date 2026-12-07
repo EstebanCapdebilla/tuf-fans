@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Ventana de TUF Fans. La abre la bandeja (tuf-fans) y solo existe mientras está a la vista."""
 import os
-import shutil
 import sys
 
 import gi
@@ -11,8 +10,9 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from tuf_fans_comun import (APP_ID, CURVE_TEMPS, DEFAULT_CURVE, FANS, HOT, PERCENT, PROFILE_FILE, PROFILES,  # noqa: E402
-                            CurveProfiles, Service, Settings, find_hwmon, interpolate, read, round_rpm, thousands)
+from tuf_fans_comun import (APP_ID, ASUSCTL, CURVE_TEMPS, DEFAULT_CURVE, FANS, HOT, PERCENT, PROFILE_FILE,  # noqa: E402
+                            PROFILES, CurveProfiles, Service, Settings, find_hwmon, interpolate, read, round_rpm,
+                            set_profile, thousands)
 
 CSS = """
 .fan-card { padding: 14px 18px; }
@@ -238,7 +238,6 @@ class Window(Adw.ApplicationWindow):
         self.send_id, self.sent_at = 0, 0
         self.profile_busy, self.last_message = False, ""
         self.asus, self.cpu = find_hwmon("asus"), find_hwmon("coretemp")
-        self.asusctl = shutil.which("asusctl")
 
         provider = Gtk.CssProvider()
         provider.load_from_string(CSS)
@@ -295,7 +294,7 @@ class Window(Adw.ApplicationWindow):
                                     subtitle="También cambia la potencia de la CPU y la GPU",
                                     model=Gtk.StringList.new([p[2] for p in PROFILES]))
         self.profile.connect("notify::selected", self.on_profile)
-        self.profile.set_sensitive(bool(self.asusctl))
+        self.profile.set_sensitive(bool(ASUSCTL))
         profile_group = Adw.PreferencesGroup()
         profile_group.add(self.profile)
         box.append(profile_group)
@@ -481,17 +480,12 @@ class Window(Adw.ApplicationWindow):
         if self.updating:
             return
         self.profile_busy = True
-        name = PROFILES[self.profile.get_selected()][1]
 
-        def done(process, result):
-            try:
-                process.wait_check_finish(result)
-            except GLib.Error:
+        def done(ok):
+            if not ok:
                 self.toasts.add_toast(Adw.Toast(title="No se pudo cambiar el modo de rendimiento"))
             self.profile_busy = False
-        Gio.Subprocess.new([self.asusctl, "profile", "set", name],
-                           Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE
-                           ).wait_check_async(None, done)
+        set_profile(PROFILES[self.profile.get_selected()][1], done)
 
     def on_close(self, *_args):
         """Cerrar termina este proceso y libera su memoria; la bandeja sigue con el control."""
@@ -531,6 +525,10 @@ class Window(Adw.ApplicationWindow):
         self.cards["cpu"].show(mode, boost, applied[0], temps[0])
         self.cards["gpu"].show(mode, boost, applied[1], temps[0] if temps[1] is None else temps[1],
                                temps[1] is not None)
+        self.modes.set_visible(not self.service.locked)
+        if self.service.locked:             # no se puede elegir velocidad: solo se enseñan las RPM
+            for card in self.cards.values():
+                card.scale.set_visible(False)
         if st:
             self.banner.set_title("Temperatura alta: ventiladores al máximo hasta que baje")
             self.banner.set_revealed(boost)

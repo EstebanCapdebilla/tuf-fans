@@ -1,5 +1,8 @@
 [Unit]
 Description=Control manual de ventiladores ASUS TUF (con vuelta segura a la BIOS)
+# El kernel EAC de CachyOS (y cualquiera con lockdown) prohíbe /dev/port: ahí no hay nada que hacer.
+ConditionKernelCommandLine=!lockdown=integrity
+ConditionKernelCommandLine=!lockdown=confidentiality
 StartLimitIntervalSec=60
 StartLimitBurst=3
 

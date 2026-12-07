@@ -16,8 +16,20 @@ class S:
 t.fansd.Server(t.fansd.Controller(t.FakeEc(), S()), sys.argv[2], None).run()
 """
 tmp = tempfile.mkdtemp(prefix="bandeja-")
-sock, config = tmp + "/sock", tmp + "/config"
-env = dict(os.environ, XDG_CONFIG_HOME=config, TUF_FANS_SOCKET=sock, GDK_BACKEND="broadway", BROADWAY_DISPLAY=":9",
+sock, config, lockdown = tmp + "/sock", tmp + "/config", tmp + "/lockdown"
+with open(tmp + "/asusctl", "w") as f:              # no se cambia el modo de rendimiento de verdad
+    f.write(f'#!/bin/sh\necho "$@" >> {tmp}/asusctl.log\n')
+os.chmod(tmp + "/asusctl", 0o755)
+
+
+def set_lockdown(text):
+    with open(lockdown, "w") as f:
+        f.write(text)
+
+
+set_lockdown("[none] integrity confidentiality\n")
+env = dict(os.environ, XDG_CONFIG_HOME=config, TUF_FANS_SOCKET=sock, TUF_FANS_LOCKDOWN=lockdown,
+           PATH=tmp + ":" + os.environ["PATH"], GDK_BACKEND="broadway", BROADWAY_DISPLAY=":9",
            G_DEBUG="fatal-criticals", GSK_RENDERER="cairo", ADW_DISABLE_PORTAL="1", GDK_DEBUG="no-portals")
 bus, loop, registered = Gio.bus_get_sync(Gio.BusType.SESSION), GLib.MainContext.default(), []
 XML = """<node><interface name="org.kde.StatusNotifierWatcher"><method name="RegisterStatusNotifierItem">
@@ -219,6 +231,30 @@ try:
     wait(lambda: service()["mode"] == "curve", "curva puesta")
     app.kill()
     wait(lambda: service()["mode"] == "auto", "los ventiladores vuelven a la BIOS")
+
+    print("Kernel EAC: el servicio no puede funcionar")
+    procs[1].terminate()
+    procs[1].wait()
+    os.unlink(sock)
+    set_lockdown("none [integrity] confidentiality\n")
+    with open(config + "/tuf-fans/ajustes.json", "w") as f:
+        json.dump({"mantener": False, "aplicar_curva": True}, f)
+    registered.clear()
+    app = start("--bandeja")
+    procs.append(app)
+    wait(lambda: registered and "Kernel EAC" in prop("ToolTip")[3], "la bandeja explica lo que pasa")
+    labels = [label for label in menu() if not label.startswith("---")]
+    assert labels == ["Abrir TUF Fans", "Modo Silencioso", "Modo Equilibrado", "Modo Turbo", "Salir"], labels
+    click("Modo Silencioso")
+    wait(lambda: os.path.exists(tmp + "/asusctl.log"), "cambia el modo de rendimiento")
+    with open(tmp + "/asusctl.log") as f:
+        assert f.read() == "profile set Quiet\n"
+    activate()
+    wait(window_open, "la ventana se abre")
+    time.sleep(2.5)
+    assert window_open() and app.poll() is None
+    click("Salir")
+    wait(lambda: app.poll() is not None and not window_open(), "Salir cierra las dos")
 
     print("Escritorio sin bandeja")
     Gio.bus_unown_name(watcher)

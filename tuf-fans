@@ -12,8 +12,8 @@ from gi.repository import Gio, GLib
 HERE = os.path.dirname(os.path.realpath(__file__))
 LIB = HERE if os.path.exists(os.path.join(HERE, "tuf_fans_comun.py")) else "/usr/local/lib/tuf-fans"
 sys.path.insert(0, LIB)
-from tuf_fans_comun import (APP_ID, FANS, PERCENT, CurveProfiles, Service, Settings, find_hwmon,  # noqa: E402
-                            interpolate, read)
+from tuf_fans_comun import (APP_ID, ASUSCTL, FANS, PERCENT, PROFILE_FILE, PROFILES, CurveProfiles, Service,  # noqa: E402
+                            Settings, find_hwmon, interpolate, read, set_profile)
 
 WINDOW = os.path.join(LIB, "tuf-fans-ventana")
 
@@ -236,6 +236,13 @@ class App(Gio.Application):
         return text + (" (al máximo por temperatura)" if st["boost"] else "")
 
     def menu(self):
+        if self.service.locked:             # sin control de los ventiladores: queda el modo de rendimiento
+            current = read(PROFILE_FILE)
+            return [("Abrir TUF Fans", None, True, self.open_window), None,
+                    *((f"Modo {label}", value == current, bool(ASUSCTL),
+                       lambda name=name: set_profile(name, lambda _ok: self.tray.update(self.summary())))
+                      for value, name, label in PROFILES),
+                    None, ("Salir", None, True, self.leave)]
         st = self.service.status
         ready, mode = st is not None, st["mode"] if st else None
         entries = [("Abrir TUF Fans", None, True, self.open_window), None,

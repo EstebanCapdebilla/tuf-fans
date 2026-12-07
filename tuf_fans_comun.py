@@ -2,11 +2,16 @@
 import glob
 import json
 import os
+import shutil
 import socket
 
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
 SOCKET_PATH = os.environ.get("TUF_FANS_SOCKET", "/run/tuf-fans/sock")
+# Con el kernel bloqueado (el EAC de CachyOS, para Fortnite) nadie puede hablar con el EC.
+LOCKDOWN_FILE = os.environ.get("TUF_FANS_LOCKDOWN", "/sys/kernel/security/lockdown")
+LOCKED_TEXT = "Kernel EAC: los ventiladores los controla la BIOS"
+ASUSCTL = shutil.which("asusctl")
 PROFILE_FILE = "/sys/firmware/acpi/platform_profile"
 PROFILES = [("quiet", "Quiet", "Silencioso"), ("balanced", "Balanced", "Equilibrado"),
             ("performance", "Performance", "Turbo")]
@@ -35,6 +40,28 @@ def read(path):
             return f.read().strip()
     except OSError:
         return None
+
+
+def locked_down(path=LOCKDOWN_FILE):
+    text = read(path)
+    return bool(text) and "[none]" not in text
+
+
+def set_profile(name, done):
+    """Cambia el modo de rendimiento con asusctl y llama a done(correcto)."""
+    def finished(process, result):
+        try:
+            process.wait_check_finish(result)
+            done(True)
+        except GLib.Error:
+            done(False)
+    try:
+        process = Gio.Subprocess.new([ASUSCTL or "asusctl", "profile", "set", name],
+                                     Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        done(False)
+        return
+    process.wait_check_async(None, finished)
 
 
 def find_hwmon(*names):
@@ -187,7 +214,7 @@ class Service:
     """Conexión con tuf-fansd. Llama a on_change(primero) con cada estado que llega y al perder la conexión."""
 
     def __init__(self, on_change):
-        self.on_change, self.status, self.error = on_change, None, ""
+        self.on_change, self.status, self.error, self.locked = on_change, None, "", False
         self.sock, self.buffer, self.watch = None, b"", 0
 
     def connect(self):
@@ -199,10 +226,12 @@ class Service:
             s.connect(SOCKET_PATH)
         except OSError as e:
             s.close()
-            self.error = ("Tu usuario no tiene permiso para usar el servicio" if isinstance(e, PermissionError)
+            self.locked = locked_down()
+            self.error = (LOCKED_TEXT if self.locked else
+                          "Tu usuario no tiene permiso para usar el servicio" if isinstance(e, PermissionError)
                           else "El servicio tuf-fansd no está activo")
             return
-        self.sock, self.buffer, self.error = s, b"", ""
+        self.sock, self.buffer, self.error, self.locked = s, b"", "", False
         self.watch = GLib.io_add_watch(s.fileno(), GLib.PRIORITY_DEFAULT,
                                        GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_data)
 
